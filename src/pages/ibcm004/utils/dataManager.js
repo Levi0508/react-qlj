@@ -1,5 +1,5 @@
 import request001 from '../services';
-import { normalizeRelatedInfo } from './beneficiary';
+import { normalizeRelatedInfo, normalizeBenefitBaseInfo } from './beneficiary';
 
 /**
  * 数据管理器 - 负责所有接口数据的获取和转换
@@ -330,6 +330,14 @@ class DataManager {
     }
   }
 
+  async getBenefitBaseInfo(clientId) {
+    const response = await request001.selectBenefitBaseInfo({ clientId });
+    if (!response?.success) {
+      throw new Error(response?.msg || response?.message || '受益人基础信息加载失败');
+    }
+    return normalizeBenefitBaseInfo(response.data);
+  }
+
   /**
    * 获取附件信息 - 参考 selectFile 方法
    * @param {string} clientId - 客户ID
@@ -577,6 +585,13 @@ class DataManager {
     } catch (error) {
       console.error('获取审核记录失败:', error);
       return { latest: [], history: [], batchTotal: 0 };
+    }
+  }
+
+  updateCachedClientStatus(clientId, clientStatus) {
+    const cached = this.cache.basicInfo;
+    if (cached && cached.client_id === clientId) {
+      this.cache.basicInfo = { ...cached, client_status: clientStatus };
     }
   }
 

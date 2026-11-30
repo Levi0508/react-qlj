@@ -1944,6 +1944,15 @@ public class ThfxqServiceImpl implements ThfxqService {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("persisted", true);
         result.put("baseInfo", benefitBaseValues(baseInfo));
+        if ("02".equals(baseInfo.getFullInfoFlag()) && thfxqMapper.restrictSubmittedClient(baseInfo.getClientId()) == 1) {
+            if (!StringUtils.hasText(baseInfo.getUpdateUser())) {
+                throw new IllegalArgumentException("缺少操作人，请刷新页面后重试");
+            }
+            if (thfxqMapper.insertBenefitRestrictionLog(baseInfo.getClientId(), baseInfo.getUpdateUser()) != 1) {
+                throw new IllegalStateException("强限制操作流水保存失败");
+            }
+            result.put("clientStatus", "2");
+        }
         return result;
     }
 

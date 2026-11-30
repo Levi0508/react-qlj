@@ -233,7 +233,7 @@ export function benefitRecordErrors(item, isSpecial, base = item, dictData = {})
       errors.push({ field: field.key, message: field.label + '须为0至100之间的数字' });
     }
   });
-  if (base.full_info_flag !== '01') {
+  if (base.full_info_flag === '02') {
     const mobile = String(item.mobno1 || '').trim(), telephone = String(item.mobno2 || '').trim();
     if (!mobile && !telephone) errors.push({ field: 'mobno1', message: '请至少填写一项联系方式（手机或固定电话）' });
   }

@@ -55,6 +55,7 @@ class CustomForm extends React.Component {
       loading: false,
       basicInfo: mockBasicInfo,
       relatedInfo: mockRelatedInfo,
+      benefitBase: undefined,
       attachments: mockAttachments,
       feedback: mockFeedback,
       clientId: null, // 将从formData的CLIENT_ID获取
@@ -273,7 +274,7 @@ class CustomForm extends React.Component {
       return;
     }
 
-    this.setState({ loading: true });
+    this.setState({ loading: true, benefitBase: undefined });
 
     try {
       const targetClientId = clientId || this.state.clientId; // 优先使用传入的clientId
@@ -292,16 +293,18 @@ class CustomForm extends React.Component {
       ]);
 
       // 然后获取依赖basicInfo的数据
-      const [relatedInfo, attachments, feedback, approvalHistory] = await Promise.all([
+      const [relatedInfo, attachments, feedback, approvalHistory, benefitBase] = await Promise.all([
         dataManager.getAllRelatedInfo(targetClientId).catch(() => mockRelatedInfo),
         dataManager.getAllAttachments(targetClientId, basicInfo?.organ_flag || '1').catch(() => mockAttachments),
         dataManager.getFeedback(targetClientId, userId).catch(() => mockFeedback),
-        dataManager.getApprovalHistory(targetClientId).catch(() => ({ latest: [], history: [] }))
+        dataManager.getApprovalHistory(targetClientId).catch(() => ({ latest: [], history: [] })),
+        basicInfo?.organ_flag === '1' ? dataManager.getBenefitBaseInfo(targetClientId).catch(() => undefined) : null
       ]);
 
       this.setState({
         basicInfo,
         relatedInfo,
+        benefitBase,
         attachments,
         feedback,
         dictData,
@@ -465,10 +468,25 @@ class CustomForm extends React.Component {
     this.setState({ attachmentUpdateTime: Date.now() });
   }
 
+  handleBenefitBaseUpdate = (benefitBase, clientStatus) => {
+    if (clientStatus === '2') {
+      dataManager.updateCachedClientStatus(this.state.clientId, clientStatus);
+      this.setState(({ basicInfo }) => ({ benefitBase, basicInfo: { ...basicInfo, client_status: clientStatus } }));
+    } else {
+      this.setState({ benefitBase });
+    }
+  };
+
   // 关联人信息更新
-  handleRelatedPersonUpdate = (data) => {
+  handleRelatedPersonUpdate = async (data) => {
     const { clientId, relatedInfo } = this.state;
     if (clientId) {
+      if (data?.reloadAllRelatedInfo) {
+        dataManager.clearRelatedInfoCache(clientId);
+        const latest = await dataManager.getAllRelatedInfo(clientId);
+        if (this.state.clientId === clientId) this.setState({ relatedInfo: latest });
+        return latest;
+      }
       // 如果data中包含allRelatedInfo（从reloadAllRelatedInfo方法传递）
       if (data && data.allRelatedInfo) {
         dataManager.clearRelatedInfoCache(clientId);
@@ -543,8 +561,10 @@ class CustomForm extends React.Component {
       // 失败时不更新状态
     }
   }
-  // 填写节点（fxqkhqr）保留完整导出校验，其他节点补齐二期受益人校验。
-  validateBeforeExport = (benefitOnly = false) => {
+  // 同一填写节点也可以从已办记录打开；只有正在填写时才拦截资料缺项。
+  validateBeforeExport = () => {
+    const { curNode } = this.state;
+    if (curNode?.nodeCode !== 'fxqkhqr' || !['0', '1'].includes(curNode.personType)) return true;
     const { basicInfo = {}, relatedInfo = {} } = this.state;
     const isEmpty = (val) => val === null || val === undefined || String(val).trim() === '';
     const splitVal = (val) => (Array.isArray(val) ? val : (isEmpty(val) ? [] : String(val).split(',')));
@@ -568,12 +588,13 @@ class CustomForm extends React.Component {
       completed_cdd: '已开展的反洗钱尽职调查工作', low_risk_explanation: '客户洗钱风险较低的评估说明',
       take_measures: '后续措施'
     };
-    const msgs = isOrgan ? benefitListErrors(beneficialOwner, basicInfo.is_special === '1') : [];
+    const msgs = isOrgan ? benefitListErrors(beneficialOwner, basicInfo.is_special === '1',
+      this.state.benefitBase, { dictData: this.state.dictData }) : [];
     const checkFields = (fields) => fields.forEach(field => {
       if (isEmpty(basicInfo[field])) msgs.push(`请填写“${fieldLabels[field] || field}”`);
     });
 
-    if (!benefitOnly && basicInfo.is_special === '1') {
+    if (basicInfo.is_special === '1') {
       // 存在反洗钱特殊情况：关联人只校验姓名，再校验特殊情况模块和附件
       if (isOrgan) {
         const noName = (list) => list.length === 0 || list.some(item => !item || isEmpty(item.related_name));
@@ -591,7 +612,7 @@ class CustomForm extends React.Component {
       if (matters.includes('2')) fields.push('missing_draft');
       if (matters.includes('99')) fields.push('special_matters_other');
       checkFields(fields);
-    } else if (!benefitOnly && isOrgan) {
+    } else if (isOrgan) {
       // 机构户：基本信息全部必填，法定代表人、授权代表人、受益所有人至少一条
       if (legalRep.length === 0) msgs.push('请添加法定代表人信息');
       if (authorizedRep.length === 0) msgs.push('请添加授权代表人信息');
@@ -624,7 +645,7 @@ class CustomForm extends React.Component {
       validateRelatedPerson(controllingShareholder, '控股股东');
       validateRelatedPerson(actualController, '实际控制人');
       validateRelatedPerson(authorizedRep, '授权代表人');
-    } else if (!benefitOnly) {
+    } else {
       // 自然人
       checkFields(['client_name', 'birthday', 'id_address', 'address', 'nationality', 'gender', 'income',
         'profession_code', 'id_type', 'id_no', 'id_begindate', 'id_enddate', 'associated_date']);
@@ -715,9 +736,11 @@ class CustomForm extends React.Component {
         // 2. 直接调用 selectRelatedInfo 获取最新关联人信息（5种类型）
         const relaTypes = ['1', '2', '3', '4', '5'];
         const typeKeys = ['legalRep', 'controllingShareholder', 'actualController', 'authorizedRep', 'beneficialOwner'];
-        const relatedRespList = await Promise.all(
-          relaTypes.map(t => request001.selectRelatedInfo({ clientId, relatedType: t, dataType: '1' }))
-        );
+        const [benefitBase, ...relatedRespList] = await Promise.all([
+          (newBasicInfo || this.state.basicInfo)?.organ_flag === '1' ?
+            dataManager.getBenefitBaseInfo(clientId).catch(() => undefined) : null,
+          ...relaTypes.map(t => request001.selectRelatedInfo({ clientId, relatedType: t, dataType: '1' }))
+        ]);
         const newRelatedInfo = {};
         relaTypes.forEach((t, i) => {
           const resp = relatedRespList[i];
@@ -730,7 +753,7 @@ class CustomForm extends React.Component {
         });
 
         // 3. 更新state并等待React渲染PDFExporter
-        const updates = {};
+        const updates = { benefitBase };
         if (newBasicInfo) updates.basicInfo = newBasicInfo;
         if (Object.keys(newRelatedInfo).length > 0) updates.relatedInfo = newRelatedInfo;
         if (Object.keys(updates).length > 0) {
@@ -743,7 +766,7 @@ class CustomForm extends React.Component {
       }
     }
 
-    if (!this.validateBeforeExport(this.state.curNode?.nodeCode !== 'fxqkhqr')) return;
+    if (!this.validateBeforeExport()) return;
 
     if (!this.pdfRef.current) {
       message.error('PDF内容未就绪');
@@ -901,6 +924,7 @@ class CustomForm extends React.Component {
     window[`getRelatedInfo_${flowCode}`] = () => {
       return this.state.relatedInfo;
     };
+    window[`validateBeneficialOwners_${flowCode}`] = this.getBeneficialOwnerErrors;
     window[`validateForm_${flowCode}`] = this.validateIBCM001Form;
     window[`setBasicInfoRequired_${flowCode}`] = this.setBasicInfoRequired;
     window[`scrollToElement_${flowCode}`] = this.scrollToElement;
@@ -971,6 +995,7 @@ class CustomForm extends React.Component {
     // 清理带命名空间的全局函数
     delete window[`getRelatedInfo_${flowCode}`];
     delete window[`validateForm_${flowCode}`];
+    delete window[`validateBeneficialOwners_${flowCode}`];
     delete window[`setBasicInfoRequired_${flowCode}`];
     delete window[`scrollToElement_${flowCode}`];
     delete window[`switchToApprovalTab_${flowCode}`];
@@ -1103,6 +1128,12 @@ class CustomForm extends React.Component {
     return result;
   }
 
+  getBeneficialOwnerErrors = (isSpecial) => {
+    const { relatedInfo, benefitBase, dictData } = this.state;
+    return benefitListErrors(relatedInfo.beneficialOwner || [], isSpecial === '1',
+      benefitBase, { forSubmit: true, dictData });
+  };
+
   /**
    * IBCM001流程提交前校验
    * @returns {Object} { valid: boolean, errors: Array, scrollTo: string, fieldErrors: Object }
@@ -1143,9 +1174,6 @@ class CustomForm extends React.Component {
 
     // 校验单个关联人记录的必填字段
     const validateRelatedPersonRecord = (record, typeLabel) => {
-      if (typeLabel === '受益所有人') {
-        return benefitListErrors([record], isSpecial === '1');
-      }
       const errors = [];
       // 获取是否政府部门标志（默认为非政府部门）
       const isGovDept = record.is_government_dept === '1' || record.isGovernmentDept === '1';
@@ -1163,6 +1191,15 @@ class CustomForm extends React.Component {
       }
       
       return errors;
+    };
+
+    // 校验受益所有人内部字段
+    const validateBeneficialOwners = () => {
+      const errors = this.getBeneficialOwnerErrors(isSpecial);
+      if (errors.length) {
+        result.formErrors.relatedPerson.push({ type: 'beneficialOwner', label: '受益所有人' });
+        result.errors.push(...errors);
+      }
     };
 
     // === 反洗钱特殊情况为"是" ===
@@ -1229,16 +1266,7 @@ class CustomForm extends React.Component {
         }
 
         // 受益所有人
-        if (!relatedInfo.beneficialOwner || relatedInfo.beneficialOwner.length === 0) {
-          result.formErrors.relatedPerson.push({ type: 'beneficialOwner', label: '受益所有人' });
-          result.errors.push('请添加"受益所有人"信息');
-        } else {
-          // 校验受益所有人内部字段
-          relatedInfo.beneficialOwner.forEach(record => {
-            const fieldErrors = validateRelatedPersonRecord(record, '受益所有人');
-            fieldErrors.forEach(error => result.errors.push(error));
-          });
-        }
+        validateBeneficialOwners();
 
         // 控股股东（可选，但如果存在则校验内部字段）
         if (relatedInfo.controllingShareholder && relatedInfo.controllingShareholder.length > 0) {
@@ -1297,17 +1325,8 @@ class CustomForm extends React.Component {
           });
         }
 
-        // 受益所有人必填
-        if (!relatedInfo.beneficialOwner || relatedInfo.beneficialOwner.length === 0) {
-          result.formErrors.relatedPerson.push({ type: 'beneficialOwner', label: '受益所有人' });
-          result.errors.push('请添加"受益所有人"信息');
-        } else {
-          // 校验受益所有人内部字段
-          relatedInfo.beneficialOwner.forEach(record => {
-            const fieldErrors = validateRelatedPersonRecord(record, '受益所有人');
-            fieldErrors.forEach(error => result.errors.push(error));
-          });
-        }
+        // 需要识别时受益所有人必填
+        validateBeneficialOwners();
 
         // 控股股东（可选，但如果存在则校验内部字段）
         if (relatedInfo.controllingShareholder && relatedInfo.controllingShareholder.length > 0) {
@@ -1792,6 +1811,8 @@ class CustomForm extends React.Component {
                             id="beneficialOwner"
                             relatedType="5"
                             relatedInfo={relatedInfo.beneficialOwner || []}
+                            benefitBase={this.state.benefitBase}
+                            onBaseUpdate={this.handleBenefitBaseUpdate}
                             attachments={attachments.beneficialOwner || []}
                             dictData={dictData}
                             clientId={clientId}
@@ -2081,6 +2102,8 @@ class CustomForm extends React.Component {
                           id="beneficialOwner"
                           relatedType="5"
                           relatedInfo={relatedInfo.beneficialOwner || []}
+                          benefitBase={this.state.benefitBase}
+                          onBaseUpdate={this.handleBenefitBaseUpdate}
                           attachments={attachments.beneficialOwner || []}
                           dictData={dictData}
                           clientId={clientId}
@@ -2147,6 +2170,7 @@ class CustomForm extends React.Component {
               relatedInfo3={relatedInfo.actualController || []}
               relatedInfo4={relatedInfo.authorizedRep || []}
               relatedInfo5={relatedInfo.beneficialOwner || []}
+              benefitBase={this.state.benefitBase}
               organFlag={basicInfo?.organ_flag || '1'}
               dictData={dictData}
               visible={true}

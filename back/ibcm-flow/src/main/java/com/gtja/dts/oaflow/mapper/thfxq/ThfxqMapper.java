@@ -56,6 +56,19 @@ public interface ThfxqMapper {
             "VALUES (s.CLIENT_ID, #{companyType, jdbcType=VARCHAR}, #{boType, jdbcType=VARCHAR}, #{fullInfoFlag, jdbcType=VARCHAR})")
     int upsertBenefitBaseInfo(RelatedInfo baseInfo);
 
+    @Update("UPDATE thjs.T_TH_CLIENT_INFO c SET CLIENT_STATUS = '2', UPDATE_TIME = SYSDATE " +
+            "WHERE c.CLIENT_ID = #{clientId} AND NVL(c.CLIENT_STATUS, '0') <> '2' " +
+            "AND (c.DATA_STATUS = '1' OR EXISTS (SELECT 1 FROM thjs.T_TH_CLIENT_INFO_HIS h " +
+            "WHERE h.CLIENT_ID = c.CLIENT_ID AND h.DATA_STATUS = '1')) " +
+            "AND NOT EXISTS (SELECT 1 FROM thjs.TB_FXQ_CUST_LIMIT l WHERE l.CUST_ID = c.CLIENT_ID " +
+            "AND TO_CHAR(SYSDATE, 'yyyymmdd') BETWEEN l.BEGIN_DATE AND l.END_DATE)")
+    int restrictSubmittedClient(@Param("clientId") String clientId);
+
+    @Insert("INSERT INTO thjs.TB_FXQ_CUST_ACTIVE_LOG (BUSI_DATE, CUST_TYPE, CUST_ID, CUST_NAME, STATUS, OP_USER) " +
+            "SELECT TO_CHAR(SYSDATE, 'yyyymmdd'), 2, c.CLIENT_ID, c.CLIENT_NAME, '2', #{operatorName} " +
+            "FROM thjs.T_TH_CLIENT_INFO c WHERE c.CLIENT_ID = #{clientId}")
+    int insertBenefitRestrictionLog(@Param("clientId") String clientId, @Param("operatorName") String operatorName);
+
     @Delete("DELETE FROM thjs.T_TH_BENEFIT_BASE_INFO WHERE CLIENT_ID = #{clientId}")
     int deleteBenefitBaseInfo(@Param("clientId") String clientId);
 

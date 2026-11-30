@@ -91,13 +91,16 @@ function BeneficialOwner(props) {
     const values = { ...baseDraft, bo_type: getBenefitBoType(baseDraft.company_type) };
     setBaseSaving(true);
     try {
+      const user = store.getModelState('user');
       const result = await services.saveBenefitBaseInfo({
-        clientId, companyType: values.company_type, boType: values.bo_type, fullInfoFlag: values.full_info_flag
+        clientId, companyType: values.company_type, boType: values.bo_type, fullInfoFlag: values.full_info_flag,
+        updateUser: user?.username || user?.userId
       });
       if (!result || !result.success) throw new Error((result && (result.msg || result.message)) || '基础信息保存失败');
-      onBaseUpdate(normalizeBenefitBaseInfo(result.data.baseInfo));
+      const { baseInfo, clientStatus } = result.data;
+      onBaseUpdate(normalizeBenefitBaseInfo(baseInfo), clientStatus);
       setBaseVisible(false);
-      message.success('受益人基础信息已保存');
+      message.success(clientStatus === '2' ? '受益人基础信息已保存，客户已设为强限制' : '受益人基础信息已保存');
       if (needsSupplement) await refresh();
     } catch (error) { message.error(error.message || '基础信息保存失败'); }
     finally { setBaseSaving(false); }
@@ -318,6 +321,7 @@ function BeneficialOwner(props) {
   const columns = [
     { title: '序号', width: 55, render: (_, item, index) => index + 1 },
     { title: '姓名', dataIndex: 'related_name', width: 110 },
+    { title: '性别', width: 80, render: (_, item) => benefitValue(item, { key: 'gender', dict: 'benefit_gender_list' }, dictData) },
     { title: '受益所有权类型', width: 260, render: (_, item) => benefitValue(item,
       { key: 'bnf_type', type: 'multi', dict: 'bnf_type_new_list' }, dictData) },
     { title: '国籍', width: 100, render: (_, item) => benefitValue(item, { key: 'nationality', dict: 'nationality_list' }, dictData) },

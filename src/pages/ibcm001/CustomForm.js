@@ -436,7 +436,14 @@ class CustomForm extends React.Component {
     this.setState({ attachmentUpdateTime: Date.now() });
   }
 
-  handleBenefitBaseUpdate = benefitBase => this.setState({ benefitBase });
+  handleBenefitBaseUpdate = (benefitBase, clientStatus) => {
+    if (clientStatus === '2') {
+      dataManager.updateCachedClientStatus(this.state.clientId, clientStatus);
+      this.setState(({ basicInfo }) => ({ benefitBase, basicInfo: { ...basicInfo, client_status: clientStatus } }));
+    } else {
+      this.setState({ benefitBase });
+    }
+  };
 
   // 关联人信息更新
   handleRelatedPersonUpdate = async (data) => {
@@ -523,8 +530,10 @@ class CustomForm extends React.Component {
     }
   }
 
-  // 填写节点保留完整校验；其他节点仅补齐 syr_2 二期受益人的导出校验。
-  validateBeforeExport = (benefitOnly = false) => {
+  // 同一填写节点也可以从已办记录打开；只有正在填写时才拦截资料缺项。
+  validateBeforeExport = () => {
+    const { curNode } = this.state;
+    if (curNode?.nodeCode !== 'xmzqr' || !['0', '1'].includes(curNode.personType)) return true;
     const { basicInfo = {}, relatedInfo = {} } = this.state;
     const isEmpty = (val) => val === null || val === undefined || String(val).trim() === '';
     const splitVal = (val) => (Array.isArray(val) ? val : (isEmpty(val) ? [] : String(val).split(',')));
@@ -554,7 +563,7 @@ class CustomForm extends React.Component {
       if (isEmpty(basicInfo[field])) msgs.push(`请填写“${fieldLabels[field] || field}”`);
     });
 
-    if (!benefitOnly && basicInfo.is_special === '1') {
+    if (basicInfo.is_special === '1') {
       // 存在反洗钱特殊情况：关联人只校验姓名，再校验特殊情况模块和附件
       if (isOrgan) {
         const noName = (list) => list.length === 0 || list.some(item => !item || isEmpty(item.related_name));
@@ -572,7 +581,7 @@ class CustomForm extends React.Component {
       if (matters.includes('2')) fields.push('missing_draft');
       if (matters.includes('99')) fields.push('special_matters_other');
       checkFields(fields);
-    } else if (!benefitOnly && isOrgan) {
+    } else if (isOrgan) {
       // 机构户：基本信息全部必填，法定代表人、授权代表人、受益所有人至少一条
       if (legalRep.length === 0) msgs.push('请添加法定代表人信息');
       if (authorizedRep.length === 0) msgs.push('请添加授权代表人信息');
@@ -605,7 +614,7 @@ class CustomForm extends React.Component {
       validateRelatedPerson(controllingShareholder, '控股股东');
       validateRelatedPerson(actualController, '实际控制人');
       validateRelatedPerson(authorizedRep, '授权代表人');
-    } else if (!benefitOnly) {
+    } else {
       // 自然人
       checkFields(['client_name', 'birthday', 'id_address', 'address', 'nationality', 'gender', 'income',
         'profession_code', 'id_type', 'id_no', 'id_begindate', 'id_enddate', 'associated_date']);
@@ -726,7 +735,7 @@ class CustomForm extends React.Component {
       }
     }
 
-    if (!this.validateBeforeExport(this.state.curNode?.nodeCode !== 'xmzqr')) return;
+    if (!this.validateBeforeExport()) return;
 
     if (!this.pdfRef.current) {
       message.error('PDF内容未就绪');

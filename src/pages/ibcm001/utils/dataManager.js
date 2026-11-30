@@ -571,6 +571,13 @@ class DataManager {
     }
   }
 
+  updateCachedClientStatus(clientId, clientStatus) {
+    const cached = this.cache.basicInfo;
+    if (cached && cached.client_id === clientId) {
+      this.cache.basicInfo = { ...cached, client_status: clientStatus };
+    }
+  }
+
   /**
    * 清除缓存
    */
