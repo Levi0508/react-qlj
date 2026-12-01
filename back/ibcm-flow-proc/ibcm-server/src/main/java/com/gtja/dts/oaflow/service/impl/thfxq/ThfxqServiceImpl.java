@@ -27,6 +27,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationContext;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.util.StringUtils;
@@ -194,7 +195,13 @@ public class ThfxqServiceImpl implements ThfxqService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public int deleteOrganEntity(String clientId, String organFlag, String relatedType, String relatedId, String dataStatus) {
+        if ("5".equals(relatedType)) {
+            validateBenefitIdentity(clientId, relatedId);
+            return thfxqMapper.deleteBenefitInfoTmp(clientId, relatedId)
+                    + thfxqMapper.deleteBenefitInfo(clientId, relatedId);
+        }
         int totalDeleted = 0;
         // 同时删除正式表和临时表的数据，确保数据能被正确删除
         totalDeleted += thfxqMapper.deleteFromRelatInfo(clientId, organFlag, relatedType, relatedId);
@@ -1867,24 +1874,32 @@ public class ThfxqServiceImpl implements ThfxqService {
 
     @Override
     public int saveRelatedInfo(List<RelatedInfo> relatedInfoList) {
+        validateBenefitBaseInfos(relatedInfoList);
         int totalAffected = 0;
         for (RelatedInfo relatedInfo : relatedInfoList) {
-            totalAffected += thfxqMapper.insertRelatedInfoTmp(relatedInfo);
+            totalAffected += thfxqMapper.insertRelatedInfoTmp(relatedInfo, false);
         }
         return totalAffected;
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public int saveOrganEntity(List<RelatedInfo> organEntityList) {
+        validateBenefitBaseInfos(organEntityList);
         int totalAffected = 0;
         for (RelatedInfo organEntity : organEntityList) {
-            totalAffected += thfxqMapper.insertRelatedInfoTmp(organEntity);
+            if ("5".equals(organEntity.getRelatedType())) {
+                prepareNewBenefit(organEntity);
+                applySavedBenefitBase(organEntity);
+            }
+            totalAffected += thfxqMapper.insertRelatedInfoTmp(organEntity, false);
         }
         return totalAffected;
     }
 
     @Override
     public int updateOrganEntity(String clientId, String relatedName, List<RelatedInfo> organEntityList, String createUser) {
+        validateBenefitBaseInfos(organEntityList);
         // 1. 删除同一关联人信息（正式表和临时表）
         thfxqMapper.deleteRelatedInfoByName(clientId, relatedName);
         thfxqMapper.deleteRelatedInfoTmpByName(clientId, relatedName);
@@ -1893,9 +1908,250 @@ public class ThfxqServiceImpl implements ThfxqService {
         int totalAffected = 0;
         for (RelatedInfo organEntity : organEntityList) {
             organEntity.setCreateUser(createUser);
-            totalAffected += thfxqMapper.insertRelatedInfoTmp(organEntity);
+            totalAffected += thfxqMapper.insertRelatedInfoTmp(organEntity, false);
         }
         return totalAffected;
+    }
+
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int updateBenefitInfo(RelatedInfo benefitInfo) {
+        prepareBenefit(benefitInfo, true);
+        validateBenefitBaseInfo(benefitInfo);
+        applySavedBenefitBase(benefitInfo);
+        RelatedInfo original = thfxqMapper.selectPersonalInfoById(benefitInfo.getClientId(), benefitInfo.getRelatedId())
+                .stream().filter(row -> "5".equals(row.getRelatedType())).findFirst().orElse(null);
+        int deleted = thfxqMapper.deleteBenefitInfoTmp(benefitInfo.getClientId(), benefitInfo.getRelatedId())
+                + thfxqMapper.deleteBenefitInfo(benefitInfo.getClientId(), benefitInfo.getRelatedId());
+        if (deleted == 0) {
+            return 0;
+        }
+        // 沿用弹窗提交写临时表的方式；后续客户保存再转主表，人员ID保持不变。
+        int affected = thfxqMapper.insertRelatedInfoTmp(benefitInfo, true);
+        if (original != null) {
+            syncPersonalInfo(original, benefitInfo, false, true);
+        }
+        return affected;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Map<String, Object> saveBenefitBaseInfo(RelatedInfo baseInfo) {
+        prepareBenefitBaseInfo(baseInfo);
+        RelatedInfo saved = thfxqMapper.selectBenefitBaseInfo(baseInfo.getClientId());
+        List<RelatedInfo> rows = thfxqMapper.selectRelatedInfo(baseInfo.getClientId(), "5", null);
+        if (saved != null && !rows.isEmpty() &&
+                (!Objects.equals(saved.getCompanyType(), baseInfo.getCompanyType()) ||
+                        !Objects.equals(saved.getBoType(), baseInfo.getBoType()) ||
+                        !sameTextValue(saved.getFullInfoFlag(), baseInfo.getFullInfoFlag()))) {
+            throw new IllegalArgumentException("如需编辑基础信息，请先删除当前所有受益人");
+        }
+        thfxqMapper.upsertBenefitBaseInfo(baseInfo);
+        if (!rows.isEmpty() && (saved == null || rows.stream().anyMatch(row -> !hasBenefitBaseInfo(row)))) {
+            thfxqMapper.updateBenefitBaseInfo(baseInfo);
+            thfxqMapper.updateBenefitBaseInfoTmp(baseInfo);
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("persisted", true);
+        result.put("baseInfo", benefitBaseValues(baseInfo));
+        if ("02".equals(baseInfo.getFullInfoFlag()) && thfxqMapper.restrictSubmittedClient(baseInfo.getClientId()) == 1) {
+            if (!StringUtils.hasText(baseInfo.getUpdateUser())) {
+                throw new IllegalArgumentException("缺少操作人，请刷新页面后重试");
+            }
+            if (thfxqMapper.insertBenefitRestrictionLog(baseInfo.getClientId(), baseInfo.getUpdateUser()) != 1) {
+                throw new IllegalStateException("强限制操作流水保存失败");
+            }
+            result.put("clientStatus", "2");
+        }
+        return result;
+    }
+
+    @Override
+    public Map<String, String> selectBenefitBaseInfo(String clientId) {
+        RelatedInfo saved = thfxqMapper.selectBenefitBaseInfo(clientId);
+        return saved == null ? null : benefitBaseValues(saved);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int deleteBenefitBaseInfo(String clientId) {
+        if (!StringUtils.hasText(clientId)) {
+            throw new IllegalArgumentException("客户号不能为空");
+        }
+        if (!thfxqMapper.selectRelatedInfo(clientId, "5", null).isEmpty()) {
+            throw new IllegalArgumentException("请先删除当前所有受益人，才能删除基础信息");
+        }
+        return thfxqMapper.deleteBenefitBaseInfo(clientId);
+    }
+
+    private Map<String, String> benefitBaseValues(RelatedInfo baseInfo) {
+        Map<String, String> values = new LinkedHashMap<>();
+        values.put("companyType", baseInfo.getCompanyType());
+        values.put("boType", baseInfo.getBoType());
+        values.put("fullInfoFlag", baseInfo.getFullInfoFlag() == null ? "" : baseInfo.getFullInfoFlag());
+        return values;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int updateRelatedEntity(String clientId, String relatedName, String sourceRelatedId,
+                                   List<RelatedInfo> organEntityList, String createUser) {
+        validateRelatedEntityUpdate(clientId, relatedName, organEntityList);
+        String organFlag = organEntityList.get(0).getOrganFlag();
+        if ("0".equals(organFlag) && StringUtils.hasText(sourceRelatedId)) {
+            RelatedInfo original = thfxqMapper.selectPersonalInfoById(clientId, sourceRelatedId).stream()
+                    .filter(row -> "0".equals(row.getOrganFlag()) && relatedName.equals(row.getRelatedName())
+                            && !"5".equals(row.getRelatedType()))
+                    .findFirst().orElse(null);
+            if (original != null) {
+                RelatedInfo submitted = organEntityList.stream()
+                        .filter(row -> original.getRelatedType().equals(row.getRelatedType()))
+                        .findFirst().orElse(organEntityList.get(0));
+                boolean syncMobile = "1".equals(original.getRelatedType()) || "4".equals(original.getRelatedType());
+                syncPersonalInfo(original, submitted, true, syncMobile);
+            }
+        }
+        thfxqMapper.deleteOtherRelatedInfoByName(clientId, relatedName, organFlag);
+        thfxqMapper.deleteOtherRelatedInfoTmpByName(clientId, relatedName, organFlag);
+        int totalAffected = 0;
+        for (RelatedInfo organEntity : organEntityList) {
+            organEntity.setCreateUser(createUser);
+            totalAffected += thfxqMapper.insertRelatedInfoTmp(organEntity, false);
+        }
+        return totalAffected;
+    }
+
+    private void syncPersonalInfo(RelatedInfo original, RelatedInfo submitted, boolean beneficiary, boolean syncMobile) {
+        Map<String, String> changes = new LinkedHashMap<>();
+        putPersonalChange(changes, "nationality", original.getNationality(), submitted.getNationality());
+        putPersonalChange(changes, "birthday", comparablePersonalDate(original.getBirthday()), submitted.getBirthday());
+        putPersonalChange(changes, "idType", original.getIdType(), submitted.getIdType());
+        putPersonalChange(changes, "idNo", original.getIdNo(), submitted.getIdNo());
+        putPersonalChange(changes, "idBegindate", comparablePersonalDate(original.getIdBegindate()), submitted.getIdBegindate());
+        putPersonalChange(changes, "idEnddate", comparablePersonalDate(original.getIdEnddate()), submitted.getIdEnddate());
+        if (syncMobile) {
+            putPersonalChange(changes, "mobno1", original.getMobno1(), submitted.getMobno1());
+        }
+        if (!changes.isEmpty()) {
+            boolean onlyMobile = changes.size() == 1 && changes.containsKey("mobno1");
+            thfxqMapper.syncRelatedPersonalInfo(submitted.getClientId(), original.getRelatedName(),
+                    changes, beneficiary, onlyMobile, false);
+            thfxqMapper.syncRelatedPersonalInfo(submitted.getClientId(), original.getRelatedName(),
+                    changes, beneficiary, onlyMobile, true);
+        }
+    }
+
+    private void putPersonalChange(Map<String, String> changes, String key, String original, String submitted) {
+        if (!sameTextValue(original, submitted)) {
+            changes.put(key, submitted);
+        }
+    }
+
+    private boolean sameTextValue(String first, String second) {
+        return (first == null ? "" : first.trim()).equals(second == null ? "" : second.trim());
+    }
+
+    private String comparablePersonalDate(String value) {
+        String date = value == null ? "" : value.trim();
+        if (date.matches("\\d{8}")) {
+            return date.substring(0, 4) + "-" + date.substring(4, 6) + "-" + date.substring(6);
+        }
+        return date;
+    }
+
+    private void prepareNewBenefit(RelatedInfo benefitInfo) {
+        prepareBenefit(benefitInfo, false);
+        if (thfxqMapper.countBenefitInfoByName(benefitInfo.getClientId(), benefitInfo.getRelatedName()) > 0) {
+            throw new IllegalArgumentException("已存在主体名称为“" + benefitInfo.getRelatedName() + "”的【受益所有人】信息，请勿重复添加！");
+        }
+        benefitInfo.setRelatedId(null);
+    }
+
+    private boolean hasBenefitBaseInfo(RelatedInfo benefitInfo) {
+        return StringUtils.hasText(benefitInfo.getCompanyType()) && StringUtils.hasText(benefitInfo.getBoType());
+    }
+
+    private void validateBenefitBaseInfo(RelatedInfo benefitInfo) {
+        if (!hasBenefitBaseInfo(benefitInfo)) {
+            throw new IllegalArgumentException("请清除浏览器缓存后再进行尝试");
+        }
+    }
+
+    private void validateBenefitBaseInfos(List<RelatedInfo> relatedInfoList) {
+        for (RelatedInfo relatedInfo : relatedInfoList) {
+            if ("5".equals(relatedInfo.getRelatedType())) {
+                validateBenefitBaseInfo(relatedInfo);
+            }
+        }
+    }
+
+    private void prepareBenefitBaseInfo(RelatedInfo baseInfo) {
+        if (baseInfo == null || !StringUtils.hasText(baseInfo.getClientId())) {
+            throw new IllegalArgumentException("客户号不能为空");
+        }
+        if (!StringUtils.hasText(baseInfo.getCompanyType())) {
+            throw new IllegalArgumentException("请选择企业性质");
+        }
+        baseInfo.setClientId(baseInfo.getClientId().trim());
+        baseInfo.setCompanyType(baseInfo.getCompanyType().trim());
+        baseInfo.setFullInfoFlag(baseInfo.getFullInfoFlag() == null ? "" : baseInfo.getFullInfoFlag().trim());
+        if (!Arrays.asList("", "01", "02").contains(baseInfo.getFullInfoFlag())) {
+            throw new IllegalArgumentException("客户信息披露情况不正确");
+        }
+        char prefix = baseInfo.getCompanyType().charAt(0);
+        baseInfo.setBoType(prefix >= '1' && prefix <= '6' ? "1" : "2");
+    }
+
+    private void applySavedBenefitBase(RelatedInfo benefitInfo) {
+        RelatedInfo saved = thfxqMapper.selectBenefitBaseInfo(benefitInfo.getClientId());
+        if (saved == null) {
+            throw new IllegalArgumentException("请先在页面填写受益人基础信息");
+        }
+        benefitInfo.setCompanyType(saved.getCompanyType());
+        benefitInfo.setBoType(saved.getBoType());
+        benefitInfo.setFullInfoFlag(saved.getFullInfoFlag());
+    }
+
+    private void prepareBenefit(RelatedInfo benefitInfo, boolean editing) {
+        if (benefitInfo == null || !"5".equals(benefitInfo.getRelatedType())) {
+            throw new IllegalArgumentException("受益人数据或角色不正确");
+        }
+        if (editing) {
+            validateBenefitIdentity(benefitInfo.getClientId(), benefitInfo.getRelatedId());
+        } else if (!StringUtils.hasText(benefitInfo.getClientId())) {
+            throw new IllegalArgumentException("客户号不能为空");
+        }
+        if (!StringUtils.hasText(benefitInfo.getRelatedName())) {
+            throw new IllegalArgumentException("受益人姓名不能为空");
+        }
+        benefitInfo.setOrganFlag("0");
+        if (StringUtils.hasText(benefitInfo.getBnfType())
+                && Arrays.asList(benefitInfo.getBnfType().split(",")).contains("NI")) {
+            benefitInfo.setSeniormgrpos("10");
+        }
+    }
+
+    private void validateBenefitIdentity(String clientId, String relatedId) {
+        if (!StringUtils.hasText(clientId) || !StringUtils.hasText(relatedId)) {
+            throw new IllegalArgumentException("客户号和受益人标识不能为空");
+        }
+    }
+
+    private void validateRelatedEntityUpdate(String clientId, String relatedName, List<RelatedInfo> organEntityList) {
+        if (!StringUtils.hasText(clientId) || !StringUtils.hasText(relatedName)
+                || organEntityList == null || organEntityList.isEmpty()) {
+            throw new IllegalArgumentException("客户号、关联人名称和关联人数据不能为空");
+        }
+        for (RelatedInfo organEntity : organEntityList) {
+            if (organEntity == null || !clientId.equals(organEntity.getClientId())
+                    || !relatedName.equals(organEntity.getRelatedName())
+                    || !Arrays.asList("1", "2", "3", "4").contains(organEntity.getRelatedType())
+                    || !Arrays.asList("0", "1").contains(organEntity.getOrganFlag())
+                    || !organEntity.getOrganFlag().equals(organEntityList.get(0).getOrganFlag())) {
+                throw new IllegalArgumentException("其他关联人修改仅允许维护当前客户的非受益人角色");
+            }
+        }
     }
 
     @Value("${file.thfxq.save.path:/data/thfxqfiles/}")

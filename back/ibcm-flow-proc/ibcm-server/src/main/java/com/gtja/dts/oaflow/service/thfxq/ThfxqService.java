@@ -9,6 +9,7 @@ import com.gtja.dts.oaflow.pojo.vo.thfxq.UpdateClientStatusRequest;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
+import java.util.Map;
 
 public interface ThfxqService {
 
@@ -131,6 +132,17 @@ public interface ThfxqService {
      * @return 影响行数
      */
     int updateOrganEntity(String clientId, String relatedName, List<RelatedInfo> organEntityList, String createUser);
+
+    int updateBenefitInfo(RelatedInfo benefitInfo);
+
+    Map<String, Object> saveBenefitBaseInfo(RelatedInfo baseInfo);
+
+    Map<String, String> selectBenefitBaseInfo(String clientId);
+
+    int deleteBenefitBaseInfo(String clientId);
+
+    int updateRelatedEntity(String clientId, String relatedName, String sourceRelatedId,
+                            List<RelatedInfo> organEntityList, String createUser);
 
     /**
      * 上传文件
