@@ -291,9 +291,23 @@ class CustomForm extends React.Component {
             <Row className="RowStyle">
               <Col span={12}>
                 <Item {...formItemLayout} label='项目名' field='PROJNAME'>
-                  {form.getFieldDecorator('PROJNAME', {
-                    initialValue: getFieldValue('PROJNAME', 'projname')
-                  })(<Input disabled />)}
+                  <div style={{ display: 'flex', alignItems: 'center' }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      {form.getFieldDecorator('PROJNAME', {
+                        initialValue: getFieldValue('PROJNAME', 'projname')
+                      })(<Input disabled />)}
+                    </div>
+                    {(projId || projInfo.projid) ? (
+                      <a
+                        href={`https://ibapp.gtht.com.cn/projectStudio/baseInfo?id=${projId || projInfo.projid}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ marginLeft: 8, whiteSpace: 'nowrap' }}
+                      >
+                        查看项目
+                      </a>
+                    ) : null}
+                  </div>
                 </Item>
               </Col>
               <Col span={12}>
